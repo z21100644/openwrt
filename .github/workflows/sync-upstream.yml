@@ -1,0 +1,50 @@
+name: Sync Upstream OpenWrt
+
+on:
+  schedule:
+    # 02:00 UTC+8; Auto-Clean and the firmware build follow this
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream-ltc-vl7m19k
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ltc_vl7m19k
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Git
+        run: |
+          git config user.email "actions@github.com"
+          git config user.name "GitHub Actions"
+
+      - name: Add upstream remote
+        run: |
+          git remote add upstream https://github.com/openwrt/openwrt.git 2>/dev/null || true
+          git remote set-url upstream https://github.com/openwrt/openwrt.git
+
+      - name: Fetch upstream
+        run: git fetch --no-tags upstream +refs/heads/main:refs/remotes/upstream/main
+
+      - name: Rebase local changes and push
+        shell: bash
+        run: bash scripts/sync-upstream.sh
+
+      - name: Show result
+        if: always()
+        run: |
+          echo "=== Sync Result ==="
+          git log --oneline -5 || true
+          echo "=== Remote Status ==="
+          git remote -v || true
