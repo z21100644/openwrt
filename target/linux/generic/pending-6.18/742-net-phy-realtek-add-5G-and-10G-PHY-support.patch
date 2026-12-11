@@ -88,10 +88,20 @@ Signed-off-by: Balázs Triszka <info@balika011.hu>
  MODULE_DESCRIPTION("Realtek PHY driver");
  MODULE_AUTHOR("Johnson Leung");
  MODULE_LICENSE("GPL");
-@@ -2906,6 +2929,125 @@ static int rtl8251b_c45_probe(struct phy
+@@ -2906,6 +2929,135 @@ static int rtl8251b_c45_probe(struct phy
  	return 0;
  }
  
++static int rtl826x_read_pkg_model(struct phy_device *phydev)
++{
++	/* A failed probe may have asserted reset. Release it before
++	 * reading the package identification registers.
++	 */
++	phy_device_reset(phydev, 0);
++
++	return phy_read_mmd(phydev, MDIO_MMD_VEND1, RTL826X_VEND1_PKG_MODEL);
++}
++
 +static int rtl8251l_match_phy_device(struct phy_device *phydev,
 +				     const struct phy_driver *phydrv)
 +{
@@ -103,7 +113,7 @@ Signed-off-by: Balázs Triszka <info@balika011.hu>
 +	if (!phydev->mdio.bus->read_c45)
 +		return 0;
 +
-+	data = phy_read_mmd(phydev, MDIO_MMD_VEND1, RTL826X_VEND1_PKG_MODEL);
++	data = rtl826x_read_pkg_model(phydev);
 +	if (data < 0)
 +		return 0;
 +
@@ -124,7 +134,7 @@ Signed-off-by: Balázs Triszka <info@balika011.hu>
 +	if (!phydev->mdio.bus->read_c45)
 +		return 0;
 +
-+	data = phy_read_mmd(phydev, MDIO_MMD_VEND1, RTL826X_VEND1_PKG_MODEL);
++	data = rtl826x_read_pkg_model(phydev);
 +	if (data < 0)
 +		return 0;
 +
@@ -145,7 +155,7 @@ Signed-off-by: Balázs Triszka <info@balika011.hu>
 +	if (!phydev->mdio.bus->read_c45)
 +		return 0;
 +
-+	data = phy_read_mmd(phydev, MDIO_MMD_VEND1, RTL826X_VEND1_PKG_MODEL);
++	data = rtl826x_read_pkg_model(phydev);
 +	if (data < 0)
 +		return 0;
 +
@@ -173,7 +183,7 @@ Signed-off-by: Balázs Triszka <info@balika011.hu>
 +	if (!phydev->mdio.bus->read_c45)
 +		return 0;
 +
-+	data = phy_read_mmd(phydev, MDIO_MMD_VEND1, RTL826X_VEND1_PKG_MODEL);
++	data = rtl826x_read_pkg_model(phydev);
 +	if (data < 0)
 +		return 0;
 +
@@ -201,7 +211,7 @@ Signed-off-by: Balázs Triszka <info@balika011.hu>
 +	if (!phydev->mdio.bus->read_c45)
 +		return 0;
 +
-+	data = phy_read_mmd(phydev, MDIO_MMD_VEND1, RTL826X_VEND1_PKG_MODEL);
++	data = rtl826x_read_pkg_model(phydev);
 +	if (data < 0)
 +		return 0;
 +
@@ -214,7 +224,7 @@ Signed-off-by: Balázs Triszka <info@balika011.hu>
  static int rtlgen_resume(struct phy_device *phydev)
  {
  	int ret = genphy_resume(phydev);
-@@ -3127,6 +3269,485 @@ static int rtlgen_sfp_config_aneg(struct
+@@ -3127,6 +3279,485 @@ static int rtlgen_sfp_config_aneg(struct
  	return 0;
  }
  
@@ -700,7 +710,7 @@ Signed-off-by: Balázs Triszka <info@balika011.hu>
  static struct phy_driver realtek_drvs[] = {
  	{
  		PHY_ID_MATCH_EXACT(0x00008201),
-@@ -3486,6 +4107,108 @@ static struct phy_driver realtek_drvs[]
+@@ -3486,6 +4117,108 @@ static struct phy_driver realtek_drvs[]
  		.led_hw_control_get	= rtl8261x_led_hw_control_get,
  		.led_hw_control_set	= rtl8261x_led_hw_control_set,
  		.led_polarity_set	= rtl8261x_led_polarity_set,
