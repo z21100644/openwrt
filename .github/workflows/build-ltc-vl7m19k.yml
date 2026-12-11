@@ -82,12 +82,11 @@ jobs:
             python3-dev python3-setuptools rsync swig unzip zlib1g-dev file wget
 
       - name: Install feeds
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
-          # The argon theme keeps its Makefile at the repository root, which
-          # the feeds scanner cannot index, so it goes into package/ instead
-          git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git package/luci-theme-argon
 
       - name: Configure
         run: |
