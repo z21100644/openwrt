@@ -55,7 +55,7 @@ sub parse_file($$) {
 		$line++;
 		next unless /\S/;
 
-		my ($type, $flags, $name, $urls) = m!^src-([\w\-]+)((?:\s+--\w+(?:=\S+)?)*)\s+(\w+)(?:\s+(\S.*))?$!;
+		my ($type, $flags, $name, $urls) = m!^src-([\w\-]+)((?:\s+--[\w-]+(?:=\S+)?)*)\s+(\w+)(?:\s+(\S.*))?$!;
 		unless ($type && $name) {
 			die "Syntax error in $fname, line $line\n";
 		}
@@ -69,9 +69,25 @@ sub parse_file($$) {
 
 		my %flags;
 		if (defined $flags) {
-			while ($flags =~ m!\s+--(\w+)(?:=(\S+))?!g) {
+			while ($flags =~ m!\s+--([\w-]+)(?:=(\S+))?!g) {
 				$flags{$1} = defined($2) ? $2 : 1;
 			}
+		}
+
+		# A root-package repository must sit one level below its feed so
+		# the package scanner and LuCI both see its actual package name.
+		if (exists $flags{'directory'}) {
+			$flags{'directory'} ne '1' &&
+				$flags{'directory'} =~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ &&
+				!exists($flags{'root'}) &&
+				$type =~ /^git(?:-full)?$/ or
+				die "Invalid --directory in $fname, line $line\n";
+		}
+		if (exists $flags{'latest-release'}) {
+			$flags{'latest-release'} eq '1' &&
+				$type eq 'git' && @src == 1 &&
+				$src[0] =~ m!^https://github\.com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+(?:\.git)?$! or
+				die "--latest-release requires a single unpinned HTTPS GitHub src-git in $fname, line $line\n";
 		}
 
 		if ($type eq "include") {
@@ -120,9 +136,20 @@ sub update_location($$)
 	return 0;
 }
 
-sub update_index($)
+sub update_index($$)
 {
-	my $name = shift;
+	my ($name, $flags) = @_;
+	my $scan_depth = 5;
+	my $scan_extra = '';
+	my $directory = $flags->{'directory'};
+	if (defined $directory) {
+		-f "feeds/$name/$directory/Makefile" or do {
+			warn "Missing root package Makefile for feed '$name'\n";
+			return 1;
+		};
+		$scan_depth = 2;
+		$scan_extra = "-path 'feeds/$name/$directory/Makefile'";
+	}
 
 	-d "./feeds/$name.tmp" or mkdir "./feeds/$name.tmp" or return 1;
 	-d "./feeds/$name.tmp/info" or mkdir "./feeds/$name.tmp/info" or return 1;
@@ -133,7 +160,21 @@ sub update_index($)
 	$is_tty = defined $is_tty ? $is_tty : $ENV{MAKE_TERMOUT};
 	$is_tty = defined $is_tty ? $is_tty : 1;
 
-	system("$mk -s -f include/scan.mk IS_TTY=$is_tty SCAN_TARGET=\"packageinfo\" SCAN_DIR=\"feeds/$name\" SCAN_NAME=\"package\" SCAN_DEPTH=5 SCAN_EXTRA=\"\" TMP_DIR=\"$ENV{TOPDIR}/feeds/$name.tmp\"");
+	if (defined $directory) {
+		# Do not accept stale package metadata after a checkout or a failed dump.
+		unlink "./feeds/$name.tmp/info/.packageinfo-$directory", "./feeds/$name.tmp/.packageinfo";
+	}
+	my $status = system("$mk -s -f include/scan.mk IS_TTY=$is_tty SCAN_TARGET=\"packageinfo\" SCAN_DIR=\"feeds/$name\" SCAN_NAME=\"package\" SCAN_DEPTH=$scan_depth SCAN_EXTRA=\"$scan_extra\" TMP_DIR=\"$ENV{TOPDIR}/feeds/$name.tmp\"");
+	if (defined $directory) {
+		return 1 if $status != 0;
+		open my $index, '<', "./feeds/$name.tmp/.packageinfo" or return 1;
+		my $found = grep { /^Package:\s+\S/ } <$index>;
+		close $index;
+		unless ($found) {
+			warn "Root package feed '$name' has no package metadata\n";
+			return 1;
+		}
+	}
 	system("$mk -s -f include/scan.mk IS_TTY=$is_tty SCAN_TARGET=\"targetinfo\" SCAN_DIR=\"feeds/$name\" SCAN_NAME=\"target\" SCAN_DEPTH=5 SCAN_EXTRA=\"\" SCAN_MAKEOPTS=\"TARGET_BUILD=1\" TMP_DIR=\"$ENV{TOPDIR}/feeds/$name.tmp\"");
 
 	system("ln -sf $name.tmp/.packageinfo ./feeds/$name.index");
@@ -204,6 +245,85 @@ my %update_method = (
 # src-git: pull broken
 # src-cpy: broken if `basename $src` != $name
 
+# Run commands without a shell; a failed command must not yield usable output.
+sub capture_feed_command {
+	my @cmd = @_;
+	open my $fh, '-|', @cmd or return undef;
+	local $/;
+	my $out = <$fh>;
+	close $fh or return undef;
+	return defined($out) ? $out : '';
+}
+
+sub latest_release_tag($) {
+	my ($src) = @_;
+	$src =~ m!^https://github\.com/([A-Za-z0-9_-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?$! or return undef;
+	my ($owner, $repo) = ($1, $2);
+	my @curl = ('curl', '--fail', '--silent', '--show-error', '--retry', '2',
+		'--connect-timeout', '10', '--max-time', '60',
+		'--header', 'Accept: application/vnd.github+json');
+	my $token = $ENV{GH_TOKEN} || $ENV{GITHUB_TOKEN};
+	push @curl, '--header', "Authorization: Bearer $token" if $token;
+	push @curl, "https://api.github.com/repos/$owner/$repo/releases/latest";
+	my $raw = capture_feed_command(@curl);
+	return undef unless defined $raw;
+	my $release = eval {
+		require JSON::PP;
+		JSON::PP::decode_json($raw);
+	};
+	if ($@ || ref($release) ne 'HASH' || $release->{draft} || $release->{prerelease}) {
+		return undef;
+	}
+	my $tag = $release->{tag_name};
+	return undef unless defined($tag) && !ref($tag) &&
+		$tag =~ /^[A-Za-z0-9][A-Za-z0-9._+\/-]*$/ &&
+		system('git', 'check-ref-format', "refs/tags/$tag") == 0;
+	return $tag;
+}
+
+sub update_release_checkout($$$) {
+	my ($name, $src, $localpath) = @_;
+	my $tag = latest_release_tag($src);
+	unless (defined $tag) {
+		warn "Cannot resolve latest stable release for feed '$name'\n";
+		return 1;
+	}
+	my @git = ('git', '-C', $localpath);
+	unless (-d "$localpath/.git") {
+		if (-e $localpath || -l $localpath) {
+			warn "Cannot initialize release feed '$name': checkout path already exists\n";
+			return 1;
+		}
+		system('git', 'init', '-q', $localpath) == 0 or return 1;
+		system(@git, 'remote', 'add', 'origin', $src) == 0 or return 1;
+	}
+	my $origin = capture_feed_command(@git, 'remote', 'get-url', 'origin');
+	if (!defined($origin) || $origin ne "$src\n") {
+		warn "Origin changed for release feed '$name'; remove or migrate the old checkout explicitly\n";
+		return 1;
+	}
+	my $dirty = capture_feed_command(@git, 'status', '--porcelain', '--untracked-files=normal');
+	if (!defined($dirty) || length($dirty)) {
+		warn "Release feed '$name' has local changes; refusing to switch releases\n";
+		return 1;
+	}
+	# Fetch the exact tag (not a branch of the same name), including annotated
+	# tags. Do not fall back to main or a previously cached release on failure.
+	system(@git, 'fetch', '--depth=1', '--no-tags', 'origin', "refs/tags/$tag") == 0 or return 1;
+	my $commit = capture_feed_command(@git, 'rev-parse', '--verify', 'FETCH_HEAD^{commit}');
+	return 1 unless defined $commit;
+	chomp $commit;
+	$commit =~ /^[0-9a-f]{40}$/ or return 1;
+	system(@git, 'checkout', '--detach', $commit) == 0 or return 1;
+	my $record = "./feeds/$name.tmp/latest-release";
+	open my $fh, '>', "$record.new" or return 1;
+	print {$fh} "$tag $commit\n" or return 1;
+	close $fh or return 1;
+	rename "$record.new", $record or return 1;
+	warn "Feed '$name' latest release: $tag ($commit)\n";
+	return 0;
+}
+
 sub update_feed_via($$$$$$$$) {
 	my $type = shift;
 	my $name = shift;
@@ -219,7 +339,14 @@ sub update_feed_via($$$$$$$$) {
 	$safename =~ s/'/'\\''/;
 	my $localpath = "./feeds/$safename";
 	my $localpath_orig;
-	if (defined $flags->{'root'}) {
+	if (defined $flags->{'directory'}) {
+		if (-l $localpath || -e "$localpath/.git") {
+			warn "Feed '$name' uses a different checkout layout; migrate or remove it first\n";
+			return 1;
+		}
+		-d $localpath or mkdir $localpath or return 1;
+		$localpath .= "/$flags->{'directory'}";
+	} elsif (defined $flags->{'root'}) {
 		$safename .= "_root";
 		$localpath_orig = $localpath;
 		$localpath .= "_root";
@@ -227,7 +354,9 @@ sub update_feed_via($$$$$$$$) {
 	my ($base_branch, $branch) = split(/;/, $src, 2);
 	my ($base_commit, $commit) = split(/\^/, $src, 2);
 
-	if( $relocate || !$m->{'update'} || !-d "$localpath/$m->{'controldir'}" ) {
+	if (exists $flags->{'latest-release'}) {
+		update_release_checkout($name, $src, $localpath) == 0 or return 1;
+	} elsif( $relocate || !$m->{'update'} || !-d "$localpath/$m->{'controldir'}" ) {
 		if (defined $flags->{'root'}) {
 			system("rm -rf $localpath_orig; ln -s $safename/$flags->{'root'} $localpath_orig");
 		}
@@ -401,6 +530,8 @@ sub list {
 	if ($opts{s}) {
 		foreach my $feed (@feeds) {
 			my $localpath = "./feeds/$feed->[1]";
+			my $flags = $feed->[3];
+			$localpath .= "/$flags->{'directory'}" if defined $flags->{'directory'};
 			my $m = $update_method{$feed->[0]};
 			my $revision;
 			if (!-d "$localpath" || !$m->{'revision'}) {
@@ -421,7 +552,23 @@ sub list {
 					$uri =~ s/[;^].*//;
 					$uri .= "^" . $revision;
 				}
-				printf "%s %s %s\n", $feed->[0], $feed->[1], $uri;
+				my $layout = defined($flags->{'directory'}) ? " --directory=$flags->{'directory'}" : '';
+				my $comment = '';
+				if (exists $flags->{'latest-release'}) {
+					if ($revision =~ /^[0-9a-f]{40}$/) {
+						# Pin the actual checkout in buildinfo, not a future latest release.
+						if (open my $record, '<', "./feeds/$feed->[1].tmp/latest-release") {
+							my $line = <$record>;
+							close $record;
+							if (defined($line) && $line =~ /^([A-Za-z0-9][A-Za-z0-9._+\/-]*) ([0-9a-f]{40})\s*$/ && $2 eq $revision) {
+								$comment = " # release $1";
+							}
+						}
+					} else {
+						$layout .= ' --latest-release';
+					}
+				}
+				printf "%s%s %s %s%s\n", $feed->[0], $layout, $feed->[1], $uri, $comment;
 			}
 			else {
 				printf "\%-10s \%-8s \%-8s \%s\n", $feed->[1], $feed->[0], $revision, join(", ", @{$feed->[2]});
@@ -818,7 +965,10 @@ sub update_feed($$$$$$$)
 	my $rebase_update=shift;
 	my $stash_update=shift;
 	my $flags=shift;
-	my $force_relocate=update_location( $name, "@$src" );
+	my $location = "@$src";
+	$location .= " --directory=$flags->{'directory'}" if defined $flags->{'directory'};
+	$location .= ' --latest-release' if exists $flags->{'latest-release'};
+	my $force_relocate=update_location( $name, $location );
 	my $rv=0;
 
 	if( $force_relocate ) {
@@ -882,11 +1032,12 @@ sub update {
 		if (not $opts{i}) {
 			update_feed($type, $name, $src, $opts{f}, $opts{r}, $opts{s}, $flags) == 0 or $failed=1;
 		}
-		push @index_feeds, $name;
+		push @index_feeds, $feed;
 	}
-	foreach my $name (@index_feeds) {
+	foreach my $feed (@index_feeds) {
+		my (undef, $name, undef, $flags) = @$feed;
 		warn "Create index file './feeds/$name.index' \n";
-		update_index($name) == 0 or do {
+		update_index($name, $flags) == 0 or do {
 			warn "failed.\n";
 			$failed=1;
 		};
@@ -947,6 +1098,12 @@ Commands:
 	    -s :           Update by rebase and autostash. (git only. Useful if local commits and uncommited changes exist)
 	    -i :           Recreate the index only. No feed update from repository is performed.
 	    -f :           Force updating feeds even if there are changed, uncommitted files.
+
+	Feed configuration flags (src-git):
+	    --directory=<package-dir> : Check out and index a single root-level package.
+	    --latest-release : Track a public GitHub repository's latest stable release
+	                       (requires curl and JSON::PP; optional GH_TOKEN).
+	                       Refuses dirty checkouts; list -fs records a pinned revision.
 
 	clean:             Remove downloaded/generated files.
 
